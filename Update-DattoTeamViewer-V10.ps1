@@ -181,3 +181,14 @@
 
         # 3. Restart service and verify final version
         Start-Sleep -Seconds 5
+
+Start-Service -Name "TeamViewer" -ErrorAction SilentlyContinue
+$TvExeAfter = $Paths | Where-Object { Test-Path $_ } | Select-Object -First 1
+$NewVersion = if ($TvExeAfter) { (Get-Item $TvExeAfter).VersionInfo.FileVersion } else { "Unknown" }
+Write-Output "Update complete! Version: $OldVersion -> $NewVersion"
+}
+catch {
+Start-Service -Name "TeamViewer" -ErrorAction SilentlyContinue
+Write-Error "Operation failed: $_"
+}
+}
