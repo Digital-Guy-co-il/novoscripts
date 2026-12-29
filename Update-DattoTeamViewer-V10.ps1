@@ -2,472 +2,221 @@
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
     $pc = $env:COMPUTERNAME
-    $x64 = [Environment]::Is64BitOperatingSystem
-    $native = if ($x64) { 'Registry64' } else { 'Registry32' }
     $pf = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
-    $pf32 = if ($x64) { ${env:ProgramFiles(x86)} } else { $pf }
-    $cv = 'SOFTWARE\Microsoft\Windows\CurrentVersion'
-    $ticket = "$pf\Datto-TV10-pending.json"
-    $tls = [Net.ServicePointManager]::SecurityProtocol
-    $wi = $mx = $work = $saved = $null
-    $locked = $keep = $false
-    Write-Host "[$pc] TeamViewer V10 | Local only | No Windows restart requested"
+    $x64 = [Environment]::Is64BitOperatingSystem
+    $views = @('Registry32')
+    if ($x64) { $views = @('Registry64','Registry32') }
+    $root = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+    $local = !([Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) -and [Environment]::UserInteractive -and ((Get-Process -Id $PID).SessionId -gt 0)
+    $admin = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (!$admin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run elevated' }
 
-    function Check-Windows {
-        $b = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine',$native)
-        try {
-            $pending = $false
-            foreach ($p in @(
-                "$cv\Component Based Servicing\RebootPending"
-                "$cv\WindowsUpdate\Auto Update\RebootRequired"
-                "$cv\Component Based Servicing\RebootInProgress"
-                "$cv\Installer\InProgress"
-            )) {
-                $k = $b.OpenSubKey($p)
-                if (!$k) { continue }
-                $k.Dispose()
-                if ($p -like '*InProgress') { throw "BUSY | $p" }
-                $pending = $true
-            }
-            $k = $b.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager')
+    function Get-TVList {
+        foreach ($v in $views) {
+            $b = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine',$v)
+            $u = $b.OpenSubKey($root)
             try {
-                if ($k.GetValue('PendingFileRenameOperations') -or
-                    $k.GetValue('PendingFileRenameOperations2')) { $pending = $true }
-            } finally { if ($k) { $k.Dispose() } }
-            if ($pending) { Write-Warning "[$pc] REBOOT PENDING | Continuing" }
-            $k = $b.OpenSubKey('SOFTWARE\Policies\Microsoft\Windows\Installer')
-            if ($k) {
-                try { if ($k.GetValue('DisableRollback') -eq 1) { throw 'Rollback disabled' } }
-                finally { $k.Dispose() }
-            }
-        } finally { $b.Dispose() }
-    }
-
-    function Get-Apps {
-        $views = if ($x64) { 'Registry32','Registry64' } else { 'Registry32' }
-        foreach ($view in $views) {
-            $b = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine',$view)
-            $u = $b.OpenSubKey("$cv\Uninstall")
-            try {
-                foreach ($key in $u.GetSubKeyNames()) {
-                    $k = $u.OpenSubKey($key)
+                foreach ($id in $u.GetSubKeyNames()) {
+                    $k = $u.OpenSubKey($id)
                     if (!$k) { continue }
                     try {
-                        $name = ([string]$k.GetValue('DisplayName')).Trim()
-                        if ($name -notmatch '^TeamViewer\b') { continue }
-                        $wrapper = $name -match '^TeamViewer( \d+)?( Host)? \(MSI Wrapper\)$'
-                        if (!$wrapper -and $name -notmatch '^TeamViewer( \d+)?( Host| Full( Client)?| Remote)?( \((32-bit|64-bit|x86|x64)\))?$') {
-                            throw "Other TeamViewer component | $name"
-                        }
-                        $id = ''
-                        if ($key -match '^\{[0-9a-f-]{36}\}$' -and $k.GetValue('WindowsInstaller') -eq 1) {
-                            $id = ([guid]$key).ToString('B').ToUpperInvariant()
-                        } else {
-                            foreach ($value in 'UninstallString','QuietUninstallString') {
-                                $cmd = [string]$k.GetValue($value)
-                                if ($cmd -match '^\s*msiexec(?:\.exe)?\s+/[IX]\s*(\{[0-9a-f-]{36}\})(?:\s+/(?:qn|quiet|norestart))*\s*$') {
-                                    $found = ([guid]$Matches[1]).ToString('B').ToUpperInvariant()
-                                    if ($id -and $id -ne $found) { throw 'Conflicting MSI identifiers' }
-                                    $id = $found
-                                }
-                            }
+                        $n = [string]$k.GetValue('DisplayName')
+                        if ($n -match '^1E\s*Client\b') { throw '1E Client detected. No automatic removal.' }
+                        if ($n -notmatch '^TeamViewer\b') { continue }
+                        if ($n -notmatch '^TeamViewer( \d+)?( Host| Full( Client)?| Remote)?( \((MSI Wrapper|32-bit|64-bit|x86|x64)\))?$') {
+                            throw "Other TeamViewer component | $n"
                         }
                         [pscustomobject]@{
-                            Key=$key; Id=$id; Name=$name; Wrap=$wrapper
-                            Version=[string]$k.GetValue('DisplayVersion')
-                            Folder=[string]$k.GetValue('InstallLocation')
-                            Role=if ($name -match '\bHost\b') {'Host'} else {'Full'}
-                            Bits=if ($view -eq 'Registry32') {32} else {64}
+                            Name=$n; ID=$id; Version=[string]$k.GetValue('DisplayVersion')
+                            Bits=if ($v -eq 'Registry32') {32} else {64}
+                            HostEdition=($n -match '\bHost\b')
+                            Wrapper=($n -match 'MSI Wrapper')
+                            MSI=($k.GetValue('WindowsInstaller') -eq 1 -and $id -match '^\{[0-9a-f-]{36}\}$')
                         }
                     } finally { $k.Dispose() }
                 }
             } finally { if ($u) { $u.Dispose() }; $b.Dispose() }
         }
     }
-
-    function Get-FileRelease($path) {
-        if (![IO.File]::Exists($path)) { return [version]'0.0.0' }
-        $v = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+    function Get-TVVersion($p) {
+        if (![IO.File]::Exists($p)) { return [version]'0.0.0' }
+        $v = [Diagnostics.FileVersionInfo]::GetVersionInfo($p)
         [version]::new($v.FileMajorPart,$v.FileMinorPart,$v.FileBuildPart)
     }
-    function Check-Path($path) {
-        if ((Test-Path -LiteralPath $path) -and
-            ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Redirected path | $path"
+    function Assert-TVSignature($p) {
+        $s = Get-AuthenticodeSignature -LiteralPath $p
+        if ($s.Status -ne 'Valid' -or $s.SignerCertificate.GetNameInfo('SimpleName',$false) -notin 'TeamViewer Germany GmbH','TeamViewer GmbH') {
+            throw "Signature rejected | $p"
         }
     }
-    function Check-Signer($path) {
-        $s = Get-AuthenticodeSignature -LiteralPath $path
-        if ($s.Status -ne 'Valid' -or $s.SignerCertificate.GetNameInfo('SimpleName',$false) -notin
-            'TeamViewer Germany GmbH','TeamViewer GmbH') { throw "Signature rejected | $path" }
-    }
-    function Release-Com($o) {
-        if ($null -ne $o) { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
-    }
-    function Read-Field($o,$key,$values) {
-        $o.GetType().InvokeMember($key,'GetProperty',$null,$o,[object[]]$values)
-    }
-    function Get-State($id) { Read-Field $wi ProductState @($id) }
-    function Get-Info($id,$field) { Read-Field $wi ProductInfo @($id,$field) }
-    function Read-Rows($db,$sql,$n) {
-        $q = $db.OpenView($sql)
+    function Get-TVPackage($p) {
+        Assert-TVSignature $p
+        $db = $wi.OpenDatabase($p,0)
+        $values = @{}
         try {
-            $null = $q.Execute()
-            while ($r = $q.Fetch()) {
-                try {
-                    $a = foreach ($i in 1..$n) { [string](Read-Field $r StringData @($i)) }
-                    ,@($a)
-                } finally { Release-Com $r }
-            }
-        } finally { try { $null = $q.Close() } finally { Release-Com $q } }
-    }
-    function Read-Package($path,$kind) {
-        Check-Path $path
-        Check-Signer $path
-        $db = $si = $null
-        try {
-            $si = Read-Field $wi SummaryInformation @($path,0)
-            $p = @{ Code=(Read-Field $si Property @(9)); Hash=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
-            $db = $wi.OpenDatabase($path,0)
-            foreach ($r in @(Read-Rows $db 'SELECT `Property`,`Value` FROM `Property`' 2)) {
-                if ($r[0] -in 'ProductCode','ProductVersion','ProductName','UpgradeCode') { $p[$r[0]]=$r[1] }
-                if ($r[0] -eq 'DISABLEROLLBACK' -and $r[1]) { throw 'Package disables rollback' }
-            }
-            if (!$p.Code -or !$p.ProductName -or !$p.ProductVersion -or
-                $p.ProductCode -ne ([guid]$p.ProductCode).ToString('B')) { throw 'Bad MSI metadata' }
-            $tables = @(Read-Rows $db 'SELECT `Name` FROM `_Tables`' 1 | ForEach-Object { $_[0] })
-            if ($kind -eq 'New') {
-                $embedded = $false
-                foreach ($r in @(Read-Rows $db 'SELECT `Cabinet` FROM `Media`' 1)) {
-                    if (!$r[0]) { continue }
-                    if ($r[0] -notlike '#*') { throw 'External cabinet' }
-                    $embedded = $true
-                }
-                if (!$embedded) { throw 'Missing embedded cabinet' }
-            }
-            $actions = @(Read-Rows $db 'SELECT `Action` FROM `InstallExecuteSequence`' 1 | ForEach-Object { $_[0] })
-            if ('ForceReboot' -in $actions -or 'ScheduleReboot' -in $actions) { throw 'MSI reboot action' }
-            if ('CustomAction' -in $tables) {
-                $sql = 'SELECT `Action`,`Type`,`Source`,`Target` FROM `CustomAction`'
-                foreach ($r in @(Read-Rows $db $sql 4)) {
-                    if ($r[0] -notin $actions) { continue }
-                    $t = [int]$r[1] -band 63
-                    if ($t -eq 51 -and $r[2] -in 'REBOOT','DISABLEROLLBACK') {
-                        if ($r[2] -cne 'REBOOT' -or $r[3] -cne 'ReallySuppress') {
-                            throw "MSI policy blocked | $kind | $($r[0]) | $($r[2])=<$($r[3])>"
+            $q = $db.OpenView('SELECT `Property`,`Value` FROM `Property`')
+            try {
+                $null = $q.Execute()
+                while ($r = $q.Fetch()) {
+                    try {
+                        $k = $r.GetType().InvokeMember('StringData','GetProperty',$null,$r,@(1))
+                        if ($k -in 'ProductCode','UpgradeCode','ProductVersion','REBOOT') {
+                            $values[$k] = $r.GetType().InvokeMember('StringData','GetProperty',$null,$r,@(2))
                         }
-                        Write-Host "MSI_POLICY | $kind | $($r[0]) | REBOOT=ReallySuppress"
-                    }
-                    if ($t -in 2,18,34,50) {
-                        $rb = (([int]$r[1] -band 0x700) -eq 0x500)
-                        Write-Host "MSI_ACTION | $kind | $($r[0]) | Type=$($r[1]) | Rollback=$rb | Source=$($r[2]) | Target=$($r[3])"
-                        if ($kind -ne 'New' -or !$manual.Count) { throw "Action needs review | $($r[0])" }
-                    }
-                    if ($kind -eq 'Wrapper' -and $t -notin 19,35,51) {
-                        throw "Wrapper custom action | $($r[3]) | Type $t"
-                    }
+                    } finally { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($r) }
                 }
-            }
-            return $p
-        } finally { Release-Com $db; Release-Com $si }
-    }
-
-    function Check-Product($item) {
-        $id = $item.Id
-        if (!$id) { throw "EXE or non-MSI | $($item.Name)" }
-        if ((Get-State $id) -ne 5 -or (Get-Info $id AssignmentType) -ne '1' -or
-            (Get-Info $id InstalledProductName) -ne $item.Name) { throw "MSI registration | $id" }
-        $path = Get-Info $id LocalPackage
-        if (!$path -or [IO.Path]::GetDirectoryName($path) -ne "$env:windir\Installer") { throw 'MSI cache unavailable' }
-        $kind = if ($item.Wrap) { 'Wrapper' } else { 'Client' }
-        $p = Read-Package $path $kind
-        if ($p.ProductCode -ne $id -or $p.ProductName -ne $item.Name -or
-            $p.Code -ne (Get-Info $id PackageCode) -or (Get-Info $id Transforms) -or
-            ([version](Get-Info $id VersionString)).ToString(3) -ne ([version]$item.Version).ToString(3) -or
-            ([version]$p.ProductVersion).ToString(3) -ne ([version]$item.Version).ToString(3) -or
-            (!$item.Wrap -and $p.UpgradeCode -ne $family)) { throw "MSI identity | $id" }
-        return $p.Hash
-    }
-    function Get-ServiceTV { Get-CimInstance -ClassName Win32_Service -Filter "Name='TeamViewer'" }
-    function Check-Layout {
-        foreach ($f in $dir,$exe,$serviceFile,"$dir\uninstall.exe","$dir\tvca.dll") { Check-Path $f }
-        if ($other -ne $dir -and (Test-Path -LiteralPath "$other\TeamViewer.exe")) { throw 'Second client detected' }
-        $s = Get-ServiceTV
-        if ($s -and ($s.StartMode -eq 'Disabled' -or
-            $s.PathName -notmatch ('^"?' + [regex]::Escape($serviceFile) + '"?(\s|$)'))) {
-            throw 'Service disabled or unexpected path'
-        }
-    }
-    function Get-VendorFile($name,$path) {
-        Write-Host "[$pc] Checking $name"
-        Invoke-WebRequest -Uri "https://download.teamviewer.com/download/$name" -UseBasicParsing -OutFile $path -TimeoutSec 300 -MaximumRedirection 5
-    }
-    function Clear-Stage($folder) {
-        if (!$folder -or [IO.Path]::GetDirectoryName($folder) -ne $pf -or
-            [IO.Path]::GetFileName($folder) -notmatch '^TV10-[a-f0-9]{32}$') { return }
-        for ($i=1; $i -le 6; $i++) {
+            } finally { $null=$q.Close(); $null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($q) }
+            $q = $db.OpenView('SELECT `Type`,`Source`,`Target` FROM `CustomAction`')
             try {
-                if (![IO.Directory]::Exists($folder)) { return }
-                Check-Path $folder
-                foreach ($file in 'reference.exe','bundle.zip','TeamViewer_Host.msi','TeamViewer_Full.msi','msi.log','plan.tmp') {
-                    [IO.File]::Delete("$folder\$file")
+                $null = $q.Execute()
+                while ($r = $q.Fetch()) {
+                    try {
+                        $t,$src,$val = foreach ($i in 1..3) { [string]$r.GetType().InvokeMember('StringData','GetProperty',$null,$r,@($i)) }
+                        if (([int]$t -band 63) -eq 51 -and $src -eq 'REBOOT' -and $val -cne 'ReallySuppress') { throw 'MSI reboot override' }
+                    } finally { $null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($r) }
                 }
-                [IO.Directory]::Delete($folder,$false)
-                return
-            } catch { Start-Sleep -Milliseconds (350*$i) }
-        }
-        Write-Warning "Cleanup incomplete | $folder"
+            } finally { $null=$q.Close(); $null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($q) }
+        } finally { $null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($db) }
+        if ($values.REBOOT -and $values.REBOOT -ne 'ReallySuppress') { throw 'Unexpected REBOOT property' }
+        return $values
     }
-    function Initialize-TVMsi {
-        if ('DattoTv10Msi' -as [type]) { return }
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class DattoTv10Msi {
-    const string D = "msi.dll";
-    const string NoRestart = "REBOOT=ReallySuppress REBOOTPROMPT=S";
-    [DllImport(D)] static extern uint MsiSetInternalUI(uint level, IntPtr owner);
-    [DllImport(D)] static extern uint MsiCloseHandle(uint h);
-    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-    [DllImport(D,CharSet=CharSet.Unicode)] static extern uint MsiEnableLog(uint mode,string path,uint attr);
-    [DllImport(D,CharSet=CharSet.Unicode)] static extern uint MsiBeginTransaction(string name,uint flags,out uint h,out IntPtr e);
-    [DllImport(D)] static extern uint MsiEndTransaction(uint state);
-    [DllImport(D,CharSet=CharSet.Unicode)] static extern uint MsiConfigureProductEx(string id,int level,int state,string cmd);
-    [DllImport(D,CharSet=CharSet.Unicode)] static extern uint MsiInstallProduct(string file,string cmd);
-    [DllImport(D,CharSet=CharSet.Unicode)] static extern int MsiQueryProductState(string id);
-    static void Check(string op,uint rc) {
-        if(rc!=0) throw new Exception(op+" MSI="+rc);
-    }
-    public static void Clean(string[] ids,string file,string log,string target,string exe,string service,string version) {
-        uint h=0, old=MsiSetInternalUI(2,IntPtr.Zero);
-        IntPtr ev=IntPtr.Zero;
-        bool active=false;
-        try {
-            if(old==0) throw new Exception("UI mode failed");
-            Check("Log",MsiEnableLog(0x1FFF,log,1));
-            Check("Begin",MsiBeginTransaction("DattoTV10-"+Guid.NewGuid(),0,out h,out ev));
-            active=true;
-            foreach(string id in ids ?? new string[0]) {
-                if(MsiQueryProductState(id)!=5) throw new Exception("State changed "+id);
-                Check("Remove "+id,MsiConfigureProductEx(id,0,2,NoRestart));
-                if(MsiQueryProductState(id)!=-1) throw new Exception("Still registered "+id);
-            }
-            Check("Install",MsiInstallProduct(file,NoRestart+" ALLUSERS=1"));
-            if(MsiQueryProductState(target)!=5 || !System.IO.File.Exists(exe))
-                throw new Exception("New client missing");
-            if(!String.IsNullOrEmpty(service) && !System.IO.File.Exists(service))
-                throw new Exception("Service file missing");
-            var f=System.Diagnostics.FileVersionInfo.GetVersionInfo(exe);
-            if(f.FileMajorPart+"."+f.FileMinorPart+"."+f.FileBuildPart!=version)
-                throw new Exception("Wrong client version");
-            uint rc=MsiEndTransaction(1);
-            active=false;
-            Check("Commit",rc);
-        } catch(Exception ex) {
-            if(active) throw new Exception(ex.Message+" Rollback="+MsiEndTransaction(0));
-            throw;
-        } finally {
-            if(h!=0) MsiCloseHandle(h);
-            if(ev!=IntPtr.Zero) CloseHandle(ev);
-            MsiEnableLog(0,null,0);
-            if(old!=0) MsiSetInternalUI(old,IntPtr.Zero);
-        }
-    }
-}
-'@
+    function Invoke-TVInstaller($cmd,$tag) {
+        $line = "$cmd /qn /norestart REBOOT=ReallySuppress /L*v `"$work\$tag.log`""
+        $p = Start-Process -FilePath "$env:windir\System32\msiexec.exe" -ArgumentList $line -WorkingDirectory $work -Wait -PassThru
+        $rc = $p.ExitCode
+        Write-Host "[$pc] $tag | $rc"
+        if ($rc -eq 3010) { throw 'Restart required. Stopped without requesting a restart.' }
+        if ($rc -eq 1641) { throw 'CRITICAL: installer reports restart already initiated' }
+        if ($rc -ne 0) { throw "$tag failed | $rc" }
     }
 
+    $sys = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine',$views[0])
     try {
-        $me = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-        if (!$me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator required' }
-        if ('ARM64' -in @($env:PROCESSOR_ARCHITECTURE,$env:PROCESSOR_ARCHITEW6432)) { throw 'Unsupported ARM64' }
-        $mx = [Threading.Mutex]::new($false,'Global\Datto-TeamViewer-Local-Upgrade')
+        $cv = 'SOFTWARE\Microsoft\Windows\CurrentVersion'
+        foreach ($key in "$cv\Installer\InProgress","$cv\Component Based Servicing\RebootInProgress","$cv\Component Based Servicing\RebootPending","$cv\WindowsUpdate\Auto Update\RebootRequired") {
+            $k = $sys.OpenSubKey($key)
+            if ($k) {
+                $k.Dispose()
+                if ($key -like '*InProgress') { throw 'Windows maintenance in progress' }
+                Write-Warning 'Pending restart. Continuing without reboot.'
+            }
+        }
+        $k = $sys.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager')
+        if ($k) {
+            try { if ($k.GetValue('PendingFileRenameOperations')) { Write-Warning 'Pending file changes. Continuing.' } }
+            finally { $k.Dispose() }
+        }
+    } finally { $sys.Dispose() }
+    $list = @(Get-TVList | Sort-Object ID)
+    if (!$list.Count) { Write-Host "[$pc] No machine installation"; return }
+    $apps = @($list | Where-Object { !$_.Wrapper })
+    if ($apps.Count -ne 1) { throw 'Cannot identify a single TeamViewer client' }
+    $app = $apps[0]
+    $role = if ($app.HostEdition) { 'Host' } else { 'Full' }
+    $bits = $app.Bits
+    $base = if ($bits -eq 32 -and $x64) { ${env:ProgramFiles(x86)} } else { $pf }
+    $dir = "$base\TeamViewer"
+    $exe = "$dir\TeamViewer.exe"
+    $svc = "$dir\TeamViewer_Service.exe"
+    $old = Get-TVVersion $exe
+    $needSvc = $app.HostEdition -or [bool](Get-Service TeamViewer -ErrorAction SilentlyContinue)
+    $manual = !$app.MSI -or $list.Count -gt 1 -or (Test-Path "$dir\uninstall.exe") -or (Test-Path "$dir\tvca.dll")
+    Write-Host "[$pc] $role $bits-bit | $old | MSI=$($app.MSI) | Wrapper=$($list.Count -gt 1)"
+    if ($manual -and !$local) { Write-Warning 'LOCAL_REQUIRED | EXE or legacy wrapper. No changes.'; return }
+    if ($old.Major -eq 0) { throw 'Client not found in standard location' }
+    $other = if ($bits -eq 32) { $pf } else { ${env:ProgramFiles(x86)} }
+    if ($x64 -and [IO.File]::Exists("$other\TeamViewer\TeamViewer.exe")) { throw 'Second client detected' }
+    if (Get-Service -Name '1EClient','1E Client' -ErrorAction SilentlyContinue) { throw '1E service detected' }
+    $family = @{
+        Host32='{150798A5-21DE-431E-BDC7-A822769BE9A2}'
+        Host64='{82861EC3-25E9-4152-AAA0-BFB2467B60B7}'
+        Full32='{98A72954-BC0F-11E8-9CC6-3F794D8C2BDE}'
+        Full64='{F0C19578-BC20-4F79-B2C3-EA824DE91F34}'
+    }["$role$bits"]
+    $wi = New-Object -ComObject WindowsInstaller.Installer
+    $mx = [Threading.Mutex]::new($false,'Global\Datto-TeamViewer-Local-Upgrade')
+    $locked = $false
+    $work = $null
+    $keep = $false
+    $tls = [Net.ServicePointManager]::SecurityProtocol
+    try {
         try { $locked = $mx.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
-        if (!$locked) { throw 'Another maintenance run is active' }
-        Check-Windows
-        Check-Path $ticket
-        $items = @(Get-Apps | Sort-Object Key)
-        $apps = @($items | Where-Object { !$_.Wrap })
-        $wrappers = @($items | Where-Object { $_.Wrap })
-        foreach ($x in $items) { Write-Host "Detected | $($x.Name) | $($x.Version) | $($x.Key)" }
-        if ($apps.Count -gt 1 -or $wrappers.Count -gt 1) { throw 'Multiple installations' }
-        if ([IO.File]::Exists($ticket)) {
-            $saved = [IO.File]::ReadAllText($ticket) | ConvertFrom-Json
-            if ($saved.PC -ne $pc -or $saved.Role -notin 'Host','Full' -or $saved.Bits -notin 32,64 -or
-                $saved.Token -notmatch '^[a-f0-9]{32}$' -or $saved.Hash -notmatch '^[a-f0-9]{64}$') {
-                throw 'Invalid pending plan'
-            }
-            foreach ($x in $items) { if ($x.Key -notin $saved.Keys) { throw 'Installation changed since staging' } }
-            $role = $saved.Role
-            $bits = [int]$saved.Bits
-            $old = [version]$saved.Old
-            $prior = "$pf\TV10-$($saved.Token)"
-            Check-Path $prior
-        } else {
-            if (!$items.Count) { Write-Host "[$pc] NO_INSTALL | No pending plan"; return }
-            $source = if ($apps.Count) { $apps[0] } else { $wrappers[0] }
-            $role = $source.Role
-            $bits = $source.Bits
-            $old = [version](([version]$source.Version).ToString(3))
+        if (!$locked) { throw 'Already running' }
+        if (!$manual) {
+            $id = ([guid]$app.ID).ToString('B').ToUpperInvariant()
+            if ($wi.GetType().InvokeMember('ProductState','GetProperty',$null,$wi,@($id)) -ne 5) { throw 'MSI not registered' }
+            $cache = $wi.GetType().InvokeMember('ProductInfo','GetProperty',$null,$wi,@($id,'LocalPackage'))
+            $installed = Get-TVPackage $cache
+            if ($installed.ProductCode -ne $id -or $installed.UpgradeCode -ne $family) { throw 'Installed MSI mismatch' }
         }
-        $dir = if ($bits -eq 32) { "$pf32\TeamViewer" } else { "$pf\TeamViewer" }
-        $other = if ($bits -eq 32) { "$pf\TeamViewer" } else { "$pf32\TeamViewer" }
-        $exe = "$dir\TeamViewer.exe"
-        $serviceFile = "$dir\TeamViewer_Service.exe"
-        foreach ($x in $items) {
-            if ($x.Role -ne $role -or $x.Bits -ne $bits) { throw 'Mixed editions or architectures' }
-            if (!$x.Wrap -and $x.Folder -and $x.Folder.TrimEnd('\') -ne $dir) { throw 'Custom installation path' }
-            $v = [version](([version]$x.Version).ToString(3))
-            if ($v -gt $old) { $old = $v }
-        }
-        Check-Layout
-        if ([IO.File]::Exists($exe)) {
-            $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($exe))
-            try {
-                $reader.BaseStream.Position = 60
-                $reader.BaseStream.Position = $reader.ReadUInt32()
-                $machine = if ($bits -eq 32) { 332 } else { 34404 }
-                if ($reader.ReadUInt32() -ne 17744 -or $reader.ReadUInt16() -ne $machine) {
-                    throw 'Client architecture mismatch'
-                }
-            } finally { $reader.Dispose() }
-        }
-        $needService = $role -eq 'Host' -or [bool](Get-ServiceTV) -or [bool]$saved.Service
-        $family = @{
-            Host32='{150798A5-21DE-431E-BDC7-A822769BE9A2}'
-            Host64='{82861EC3-25E9-4152-AAA0-BFB2467B60B7}'
-            Full32='{98A72954-BC0F-11E8-9CC6-3F794D8C2BDE}'
-            Full64='{F0C19578-BC20-4F79-B2C3-EA824DE91F34}'
-        }["$role$bits"]
-        $wi = New-Object -ComObject WindowsInstaller.Installer
-        $plan = @($wrappers) + @($apps)
-        $ids = [string[]]@($plan | Where-Object { $_.Id } | ForEach-Object { $_.Id })
-        $manual = @()
-        $hashes = @{}
-        foreach ($x in $plan) {
-            try { $hashes[$x.Key] = Check-Product $x }
-            catch { $manual += $_.Exception.GetBaseException().Message }
-        }
-        if (Test-Path -LiteralPath "$dir\uninstall.exe") { $manual += 'EXE uninstaller present' }
-        if (!$wrappers.Count -and (Test-Path -LiteralPath "$dir\tvca.dll")) { $manual += 'Legacy DLL remains' }
-        if (!$apps.Count -and ((Get-ServiceTV) -or [IO.File]::Exists($exe) -or [IO.File]::Exists($serviceFile))) {
-            $manual += 'Client files or service still present'
-        }
-        if ($saved) {
-            foreach ($id in $saved.Ids) {
-                if ($id -notin $ids -and (Get-State $id) -ne -1) { $manual += "MSI still registered $id" }
-            }
-        }
-        if (([IO.DriveInfo]::new([IO.Path]::GetPathRoot($pf))).AvailableFreeSpace -lt 1GB) { throw 'Low disk space' }
-        $token = [guid]::NewGuid().ToString('N')
-        $work = (New-Item -ItemType Directory -Path $pf -Name "TV10-$token").FullName
+        $work = (New-Item -ItemType Directory -Path $pf -Name "TV-Setup-$([guid]::NewGuid().ToString('N'))").FullName
         [Net.ServicePointManager]::SecurityProtocol = $tls -bor [Net.SecurityProtocolType]::Tls12
-        $part = if ($role -eq 'Host') { '_Host' } else { '' }
+        $url = 'https://download.teamviewer.com/download'
+        $part = if ($app.HostEdition) { '_Host' } else { '' }
         $suffix = if ($bits -eq 64) { '_x64' } else { '' }
-        $ref = "$work\reference.exe"
-        Get-VendorFile "TeamViewer${part}_Setup$suffix.exe" $ref
-        Check-Signer $ref
-        $latest = Get-FileRelease $ref
-        Write-Host "[$pc] $role $bits-bit | Installed baseline $old | Vendor $latest"
-        if ($latest -lt [version]'15.85.6' -or $old -gt $latest -or
-            (Get-FileRelease $exe) -gt $latest -or (Get-FileRelease $serviceFile) -gt $latest) {
-            throw 'Downgrade blocked'
-        }
+        $ref = "$work\version.exe"
+        Invoke-WebRequest "$url/TeamViewer${part}_Setup$suffix.exe" -UseBasicParsing -OutFile $ref -TimeoutSec 240
+        Assert-TVSignature $ref
+        $latest = Get-TVVersion $ref
+        if ($latest -lt $old -or $latest -lt (Get-TVVersion $svc) -or $latest -lt [version](([version]$app.Version).ToString(3))) { throw 'Downgrade blocked' }
+        $zip = "$work\package.zip"
         $leaf = "TeamViewer_$role.msi"
-        $media = "$work\$leaf"
-        if ($saved -and $saved.Release -eq "$latest" -and [IO.File]::Exists("$prior\$leaf")) {
-            Check-Path "$prior\$leaf"
-            [IO.File]::Copy("$prior\$leaf",$media)
-            if ((Get-FileHash -LiteralPath $media).Hash -ne $saved.Hash) { throw 'Saved package changed' }
-        } else {
-            $zip = "$work\bundle.zip"
-            Get-VendorFile "version_$($latest.Major)x/TeamViewer_MSI$bits.zip" $zip
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-            $z = [IO.Compression.ZipFile]::OpenRead($zip)
-            try {
-                $e = @($z.Entries | Where-Object { $_.Name -eq $leaf })
-                if ($e.Count -ne 1 -or $e[0].Length -lt 1MB -or $e[0].Length -gt 512MB) { throw 'Invalid ZIP' }
-                [IO.Compression.ZipFileExtensions]::ExtractToFile($e[0],$media)
-            } finally { $z.Dispose() }
-        }
-        $new = Read-Package $media New
-        if ($new.UpgradeCode -ne $family -or ([version]$new.ProductVersion).ToString(3) -ne "$latest") {
-            throw 'MSI edition or release mismatch'
-        }
-        Write-Host "[$pc] VERIFIED MEDIA | $leaf | $latest"
-        $now = @(Get-Apps | Sort-Object Key)
-        if (($items | ConvertTo-Json -Compress) -ne ($now | ConvertTo-Json -Compress)) { throw 'Inventory changed' }
-        Check-Windows
-        Check-Layout
-        Initialize-TVMsi
-        if ($manual.Count) {
-            if (!$saved) {
-                $record = @{
-                    PC=$pc; Role=$role; Bits=$bits; Old="$old"; Release="$latest"
-                    Token=$token; Hash=$new.Hash; Service=$needService; Ids=$ids
-                    Keys=@($items | ForEach-Object { $_.Key })
-                }
-                [IO.File]::WriteAllText("$work\plan.tmp",($record | ConvertTo-Json -Compress))
-                [IO.File]::Move("$work\plan.tmp",$ticket)
-                $keep = $true
-                foreach ($file in 'bundle.zip','reference.exe') {
-                    try { [IO.File]::Delete("$work\$file") } catch { Write-Warning "Retained $file" }
-                }
-            }
-            Write-Warning "[$pc] MANUAL_REQUIRED | $($manual -join ' | ')"
-            Write-Host "No uninstall attempted. Rerun after separate removal. Plan | $ticket"
-            return
-        }
-        if ($new.ProductCode -notin $ids -and (Get-State $new.ProductCode) -ne -1) {
-            throw 'Target already registered outside plan'
-        }
-        foreach ($x in $plan) {
-            if ((Check-Product $x) -ne $hashes[$x.Key]) { throw 'Registered package changed' }
-        }
-        if ((Get-FileHash -LiteralPath $media -Algorithm SHA256).Hash -ne $new.Hash) { throw 'Media changed' }
-        $required = if ($needService) { $serviceFile } else { '' }
-        if ((Get-FileRelease $exe) -gt $latest -or (Get-FileRelease $serviceFile) -gt $latest) { throw 'Client changed' }
-        if ((Test-Path -LiteralPath "$dir\uninstall.exe") -or
-            (!$wrappers.Count -and (Test-Path -LiteralPath "$dir\tvca.dll"))) { throw 'Layout changed' }
+        $msi = "$work\$leaf"
+        Invoke-WebRequest "$url/version_$($latest.Major)x/TeamViewer_MSI$bits.zip" -UseBasicParsing -OutFile $zip -TimeoutSec 300
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $z = [IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            $e = @($z.Entries | Where-Object { $_.Name -eq $leaf })
+            if ($e.Count -ne 1 -or $e[0].Length -lt 1MB -or $e[0].Length -gt 512MB) { throw 'Invalid ZIP' }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($e[0],$msi)
+        } finally { $z.Dispose() }
+        $new = Get-TVPackage $msi
+        if (!$new.ProductCode -or $new.UpgradeCode -ne $family -or ([version]$new.ProductVersion).ToString(3) -ne "$latest") { throw 'Wrong installer' }
+        $hash = (Get-FileHash -LiteralPath $msi).Hash
+        Write-Host "[$pc] VERIFIED | $leaf | $latest | $msi"
+        $now = @(Get-TVList | Sort-Object ID)
+        if (($now | ConvertTo-Json -Compress) -ne ($list | ConvertTo-Json -Compress) -or (Get-TVVersion $exe) -ne $old) { throw 'Installation changed' }
         $keep = $true
-        Write-Host "[$pc] CLEAN | Removing $($ids.Count) MSI products | Installing $leaf"
-        [DattoTv10Msi]::Clean($ids,$media,"$work\msi.log",$new.ProductCode,$exe,$required,"$latest")
-        foreach ($id in $ids) {
-            if ($id -ne $new.ProductCode -and (Get-State $id) -ne -1) { throw "Old MSI remains | $id" }
+        if ($manual) {
+            Write-Host "[$pc] Local removal required. Leave this console open."
+            Start-Process -FilePath "$env:windir\System32\control.exe" -ArgumentList 'appwiz.cpl'
+            $answer = Read-Host 'Remove TeamViewer entries only. Never choose Restart. Type DONE after removal or press Enter to cancel'
+            if ($answer -ne 'DONE') { Write-Warning 'Cancelled'; return }
+        } else {
+            Invoke-TVInstaller "/x $id" 'Remove'
         }
+        for ($i=0; $i -lt 20; $i++) {
+            if (!(Get-Service TeamViewer -ErrorAction SilentlyContinue) -and ![IO.File]::Exists($exe) -and ![IO.File]::Exists($svc)) { break }
+            Start-Sleep -Seconds 1
+        }
+        if ($i -eq 20 -or @(Get-TVList).Count -or (Test-Path "$dir\tvca.dll") -or (Test-Path "$dir\uninstall.exe")) { throw 'Removal incomplete' }
+        if ((Get-FileHash -LiteralPath $msi).Hash -ne $hash) { throw 'Installer changed' }
+        Invoke-TVInstaller "/i `"$msi`" ALLUSERS=1" 'Install'
         for ($i=0; $i -lt 30; $i++) {
-            $svc = Get-ServiceTV
-            if (!$svc -and !$needService) { break }
-            if ($svc.State -eq 'Running' -and (Get-FileRelease $serviceFile) -eq $latest) { break }
+            $s = Get-Service TeamViewer -ErrorAction SilentlyContinue
+            if ((Get-TVVersion $exe) -eq $latest -and ((!$needSvc -and !$s) -or ($s.Status -eq 'Running' -and (Get-TVVersion $svc) -eq $latest))) { break }
             Start-Sleep -Seconds 2
         }
-        Check-Layout
-        $after = @(Get-Apps)
-        if ($i -eq 30 -or $after.Count -ne 1 -or $after[0].Id -ne $new.ProductCode -or $after[0].Wrap -or
-            $after[0].Bits -ne $bits -or $after[0].Role -ne $role -or (Get-FileRelease $exe) -ne $latest -or
-            (Get-State $new.ProductCode) -ne 5 -or (Get-Info $new.ProductCode PackageCode) -ne $new.Code -or
-            [IO.File]::Exists("$dir\tvca.dll") -or [IO.File]::Exists("$dir\uninstall.exe")) {
-            throw 'Post-install verification failed'
-        }
-        if ($svc) {
-            $proc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($svc.ProcessId)"
-            if ($proc.ExecutablePath -ne $serviceFile) { throw 'Service process mismatch' }
-        }
-        if ($saved) { [IO.File]::Delete($ticket); Clear-Stage $prior }
+        $after = @(Get-TVList)
+        if ($i -eq 30 -or $after.Count -ne 1 -or $after[0].ID -ne $new.ProductCode) { throw 'Verification failed' }
         $keep = $false
-        Write-Host "[$pc] CLEAN_OK | $role $bits-bit | $latest | Assignment not checked"
-    } catch {
-        $msg = $_.Exception.GetBaseException().Message
-        if ($msg -match 'MSI=3010\b') { Write-Warning 'Reboot required by MSI. No restart requested by script.' }
-        if ($msg -match 'MSI=1641\b') { Write-Warning 'CRITICAL - Installer reports restart already initiated' }
-        throw "[$pc] FAILED | $msg"
+        Write-Host "[$pc] SUCCESS | $role $bits-bit | $latest"
     } finally {
-        [Net.ServicePointManager]::SecurityProtocol = $tls
-        if ($wi) { Release-Com $wi }
-        if ($work) {
-            if ($keep) { Write-Host "Retained | $work" } else { Clear-Stage $work }
-        }
         if ($locked) { $mx.ReleaseMutex() }
-        if ($mx) { $mx.Dispose() }
+        $mx.Dispose()
+        [Net.ServicePointManager]::SecurityProtocol = $tls
+        $null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($wi)
+        if ($work -and $keep) { Write-Warning "Retained | $work" }
+        elseif ($work) {
+            for ($i=1; $i -le 5; $i++) {
+                try {
+                    if ([IO.File]::GetAttributes($work) -band [IO.FileAttributes]::ReparsePoint) { throw 'Redirected path' }
+                    foreach ($file in 'version.exe','package.zip','TeamViewer_Host.msi','TeamViewer_Full.msi','Install.log','Remove.log') { [IO.File]::Delete("$work\$file") }
+                    [IO.Directory]::Delete($work,$false)
+                    break
+                }
+                catch { if ($i -eq 5) { Write-Warning "Cleanup pending | $work" } else { Start-Sleep -Seconds 1 } }
+            }
+        }
     }
 }
