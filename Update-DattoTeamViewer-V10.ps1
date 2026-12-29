@@ -158,6 +158,9 @@
                         Write-Host "MSI_ACTION | $kind | $($r[0]) | Type=$($r[1]) | Rollback=$rb | Source=$($r[2]) | Target=$($r[3])"
                         if ($kind -ne 'New' -or !$manual.Count) { throw "Action needs review | $($r[0])" }
                     }
+                    if ($kind -eq 'Wrapper' -and $t -notin 19,35,51) {
+                        throw "Wrapper custom action | $($r[3]) | Type $t"
+                    }
                 }
             }
             return $p
