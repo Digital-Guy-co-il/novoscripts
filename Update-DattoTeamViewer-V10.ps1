@@ -1,7 +1,7 @@
+param([switch]$Update)
 & {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
-    $ForceClean = $false
     $pc = $env:COMPUTERNAME
     $os64 = [Environment]::Is64BitOperatingSystem
     $pf = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
@@ -55,6 +55,7 @@
     }
     function Get-TVDownload([uri]$url,$file) {
         if (!$url.IsAbsoluteUri -or $url.Scheme -ne 'https') { throw 'HTTPS required' }
+        Write-Host "[$pc] Downloading $($url.Segments[-1])"
         Invoke-WebRequest -Uri $url -UseBasicParsing -OutFile $file -TimeoutSec 300 -Headers @{'Cache-Control'='no-cache';Pragma='no-cache'} -UserAgent 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
     }
     function Close-TVCom($obj) {
@@ -96,12 +97,20 @@
     function Invoke-TVMsi($tag,$cmd) {
         if ($state.OneE -or (Get-Service -Name '1EClient','1E Client' -ErrorAction SilentlyContinue)) { throw '1E Client detected' }
         if ((Get-FileHash -LiteralPath $msi).Hash -ne $hash) { throw 'MSI changed' }
-        $line="$cmd /qn /norestart REBOOT=ReallySuppress /L*v `"$work\$tag.log`""
+        $line="$cmd /qn /norestart REBOOT=ReallySuppress /L*v! `"$work\$tag.log`""
         $pi=[Diagnostics.ProcessStartInfo]::new("$env:windir\System32\msiexec.exe",$line)
         $pi.UseShellExecute=$false
         $pi.WorkingDirectory=$work
+        Write-Host "[$pc] $tag | START | $work\$tag.log"
         $p=[Diagnostics.Process]::Start($pi)
-        try { $p.WaitForExit(); $rc=$p.ExitCode } finally { $p.Dispose() }
+        try {
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            while (!$p.WaitForExit(15000)) {
+                $log=Get-Item -LiteralPath "$work\$tag.log" -ErrorAction SilentlyContinue
+                Write-Host "[$pc] $tag | Waiting $([int]$timer.Elapsed.TotalSeconds)s | PID=$($p.Id) | Bytes=$($log.Length) | LastWrite=$($log.LastWriteTime)"
+            }
+            $rc=$p.ExitCode
+        } finally { $p.Dispose() }
         Write-Host "[$pc] $tag | $rc"
         if ($rc -eq 1641) { $state.Critical=$true; throw 'CRITICAL | Installer reported restart initiated' }
         if ($rc -eq 3010) { $state.Pending=$true; Write-Warning '3010 | Restart required. No restart requested.'; return }
@@ -146,31 +155,73 @@
         if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $file).Length -ne [long]$size) { throw 'DLL extraction failed' }
         return $file
     }
-    function Test-TVHealth {
-        if ((Get-TVVersion $exe) -ne $latest) { return $false }
-        $s=Get-Service -Name TeamViewer -ErrorAction SilentlyContinue
-        if (!$s) { return !$needSvc }
-        return ($s.Status -eq 'Running' -and (Get-TVVersion $svc) -eq $latest)
+    function Get-TVStatus {
+        $list=@(Get-TVApps)
+        $regOK=$list.Count -eq 1 -and $list[0].Role -eq 'Full' -and $list[0].Bits -eq 64 -and $list[0].Type -ne 'Wrapper'
+        if ($regOK) { $regOK=(Convert-TVVersion $list[0].Version) -eq $latest }
+        if ($regOK -and $list[0].Type -eq 'MSI') { $regOK=(Get-TVMsiState $list[0].ID) -eq 5 }
+        $cvExe=Get-TVVersion $exe
+        $cvSvc=Get-TVVersion $svc
+        $x64=$false
+        if ($cvExe.Major) {
+            $reader=[IO.BinaryReader]::new([IO.File]::OpenRead($exe))
+            try {
+                $reader.BaseStream.Position=60
+                $reader.BaseStream.Position=$reader.ReadInt32()
+                $x64=($reader.ReadUInt32() -eq 0x4550 -and $reader.ReadUInt16() -eq 0x8664)
+            } finally { $reader.Dispose() }
+        }
+        $files=@(foreach ($n in 'TeamViewer.exe','TeamViewer_Service.exe','tvca.dll','uninstall.exe') {
+            if ([IO.File]::Exists("$dir32\$n")) { "$dir32\$n" }
+        })
+        if ([IO.File]::Exists("$dir\tvca.dll")) { $files+="$dir\tvca.dll" }
+        if ($list.Count -eq 1 -and $list[0].Type -eq 'MSI' -and [IO.File]::Exists("$dir\uninstall.exe")) { $files+="$dir\uninstall.exe" }
+        $s=Get-CimInstance -ClassName Win32_Service -Filter "Name='TeamViewer'"
+        $p=if ($s.ProcessId) { Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($s.ProcessId)" }
+        $pathOK=$s -and $s.PathName.Trim() -match ('^"?' + [regex]::Escape($svc) + '"?(\s|$)')
+        $layout=$regOK -and $x64 -and $cvExe -eq $latest -and $cvSvc -eq $latest -and !$files.Count -and $pathOK
+        if ($layout) { Assert-TVSigner $exe; Assert-TVSigner $svc }
+        $b=[Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry64')
+        try {
+            $k=$b.OpenSubKey('SOFTWARE\TeamViewer')
+            $online=if ($k) { try { $k.GetValue('Always_Online') } finally { $k.Dispose() } }
+            $k=$b.OpenSubKey('SOFTWARE\TeamViewer\DefaultSettings')
+            $gui=if ($k) { try { $k.GetValue('Autostart_GUI') } finally { $k.Dispose() } }
+        } finally { $b.Dispose() }
+        $ok=$layout -and $s.State -eq 'Running' -and $s.StartMode -eq 'Auto' -and $p.ExecutablePath -eq $svc -and $online -eq 1 -and $gui -eq 1
+        [pscustomobject]@{
+            Computer=$pc; Result=if ($ok) { 'PASS' } else { 'CHECK' }
+            Registrations=(@($list | ForEach-Object { "$($_.Role) $($_.Bits)-bit $($_.Type) $($_.Version)" }) -join ' | ')
+            Latest=$latest; Client=$cvExe; X64=$x64; ServiceFile=$cvSvc
+            Service=$s.State; StartMode=$s.StartMode; ConfiguredPath=$s.PathName; RunningPath=$p.ExecutablePath
+            Always_Online=$online; Autostart_GUI=$gui; OldFiles=($files -join ' | '); LayoutOK=$layout
+        }
     }
     function Confirm-TVInstall {
-        for ($i=0; $i -lt 30; $i++) {
-            if ($needSvc -and $i -eq 3 -and (Get-TVVersion $svc) -eq $latest) {
-                $s=Get-Service -Name TeamViewer -ErrorAction SilentlyContinue
-                if ($s.Status -eq 'Stopped') { Assert-TVSigner $svc; Start-Service -Name TeamViewer }
-            }
-            if (Test-TVHealth) {
-                $a=@(Get-TVApps)
-                if ($a.Count -eq 1 -and $a[0].Type -eq 'MSI' -and $a[0].ID -eq $new.ProductCode -and
-                    (Get-TVMsiState $new.ProductCode) -eq 5 -and (Convert-TVVersion $a[0].Version) -eq $latest -and
-                    ![IO.File]::Exists($dll) -and ![IO.File]::Exists("$dir\uninstall.exe")) {
-                    Assert-TVSigner $exe
-                    if ([IO.File]::Exists($svc)) { Assert-TVSigner $svc }
-                    return
-                }
-            }
+        for ($i=0; $i -lt 12; $i++) {
+            $report=Get-TVStatus
+            if ($report.LayoutOK) { break }
             Start-Sleep -Seconds 2
         }
-        throw "Verification failed | Expected $latest | Found $(Get-TVVersion $exe)"
+        if (!$report.LayoutOK) { $report | Format-List | Out-Host; throw 'Unexpected client or service layout' }
+        if ($report.StartMode -ne 'Auto') { Set-Service -Name TeamViewer -StartupType Automatic }
+        if ($report.Always_Online -ne 1 -or $report.Autostart_GUI -ne 1) {
+            $b=[Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry64')
+            try {
+                $k=$b.CreateSubKey('SOFTWARE\TeamViewer')
+                try { $k.SetValue('Always_Online',1,'DWord') } finally { $k.Dispose() }
+                $k=$b.CreateSubKey('SOFTWARE\TeamViewer\DefaultSettings')
+                try { $k.SetValue('Autostart_GUI',1,'DWord') } finally { $k.Dispose() }
+            } finally { $b.Dispose() }
+        }
+        if ($report.Service -eq 'Stopped') { Start-Service -Name TeamViewer }
+        for ($i=0; $i -lt 12; $i++) {
+            $report=Get-TVStatus
+            if ($report.Result -eq 'PASS') { break }
+            Start-Sleep -Seconds 2
+        }
+        $report | Format-List | Out-Host
+        if ($report.Result -ne 'PASS') { throw 'Full Client x64 or startup verification failed' }
     }
     $state=@{OneE=$false;Pending=$false;Critical=$false}
     $savedTLS=[Net.ServicePointManager]::SecurityProtocol
@@ -199,6 +250,24 @@
 
         $arch=if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
         if (!$os64 -or $arch -ne 'AMD64') { throw 'Full x64 requires x64 Windows. No changes.' }
+        $dir="$pf\TeamViewer"
+        $dir32="$pf32\TeamViewer"
+        $exe="$dir\TeamViewer.exe"
+        $svc="$dir\TeamViewer_Service.exe"
+        $wi=New-Object -ComObject WindowsInstaller.Installer
+        [Net.ServicePointManager]::SecurityProtocol=$savedTLS -bor [Net.SecurityProtocolType]::Tls12
+        $work=(New-Item -ItemType Directory -Path $pf -Name "TV-Setup-$([guid]::NewGuid().ToString('N'))").FullName
+        $url='https://download.teamviewer.com/download'
+        $ref="$work\TeamViewer_Setup_x64.exe"
+        Get-TVDownload "$url/TeamViewer_Setup_x64.exe" $ref
+        Assert-TVSigner $ref
+        $latest=Get-TVVersion $ref
+        if (!$latest.Major) { throw 'Cannot verify release' }
+        Write-Host "[$pc] TARGET | Full Client x64 | $latest"
+        if (!$Update) {
+            Get-TVStatus | Format-List
+            return
+        }
         $apps=@(Get-TVApps | Sort-Object ID)
         $wrap=@($apps | Where-Object { $_.Type -eq 'Wrapper' })
         $client=@($apps | Where-Object { $_.Type -ne 'Wrapper' })
@@ -206,13 +275,7 @@
         $hosts=@($client | Where-Object { $_.Type -eq 'MSI' -and $_.Role -eq 'Host' -and $_.Bits -eq 32 })
         $dual=(!$wrap.Count -and $client.Count -eq 2 -and $full.Count -eq 1 -and $hosts.Count -eq 1)
         if ($wrap.Count -gt 1 -or ($client.Count -gt 1 -and !$dual)) { throw "Conflicting registrations | $($apps.ID -join ', ')" }
-        $dir="$pf\TeamViewer"
-        $dir32="$pf32\TeamViewer"
-        $exe="$dir\TeamViewer.exe"
-        $svc="$dir\TeamViewer_Service.exe"
-        $dll="$dir\tvca.dll"
         $service=Get-Service -Name TeamViewer -ErrorAction SilentlyContinue
-        $needSvc=[bool]$service
         $current=if ($client.Count) { $client[0] } elseif ($wrap.Count) { $wrap[0] } else { $null }
         if ($dual) { $current=$full[0] }
         $oldDir=if ($current -and $current.Bits -eq 32) { $dir32 } else { $dir }
@@ -229,7 +292,6 @@
         function Test-TVRunning($path) {
             $s=Get-CimInstance -ClassName Win32_Service -Filter "Name='TeamViewer'"
             if (!$s -or $s.State -ne 'Running' -or !$s.ProcessId) { return $false }
-            if ($dual -and $path -eq $svc -and $s.StartMode -ne 'Auto') { return $false }
             if ($s.PathName.Trim() -notmatch ('^"?' + [regex]::Escape($path) + '"?(\s|$)')) { return $false }
             $p=Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($s.ProcessId)"
             return ($p.ExecutablePath -eq $path)
@@ -247,31 +309,9 @@
             if (![IO.File]::Exists("$dir\uninstall.exe")) { throw 'Incomplete EXE registration' }
         }
         if ($dual) { Assert-TVDual }
-        [Net.ServicePointManager]::SecurityProtocol=$savedTLS -bor [Net.SecurityProtocolType]::Tls12
-        $work=(New-Item -ItemType Directory -Path $pf -Name "TV-Setup-$([guid]::NewGuid().ToString('N'))").FullName
-        $url='https://download.teamviewer.com/download'
-        $ref="$work\TeamViewer_Setup_x64.exe"
-        Get-TVDownload "$url/TeamViewer_Setup_x64.exe" $ref
-        Assert-TVSigner $ref
-        $latest=Get-TVVersion $ref
-        if (!$latest.Major) { throw 'Cannot verify release' }
-        Write-Host "[$pc] TARGET | Full Client x64 | $latest"
         if ($old -gt $latest -or (Get-TVVersion "$oldDir\TeamViewer_Service.exe") -gt $latest) { throw 'Downgrade blocked' }
         foreach ($a in $apps) {
             if ((Convert-TVVersion $a.Version) -gt $latest) { throw 'Newer version registered' }
-        }
-        function Test-TVFull64 {
-            $a=@(Get-TVApps)
-            if ($a.Count -ne 1 -or $a[0].Role -ne 'Full' -or $a[0].Bits -ne 64) { return $false }
-            if ((Convert-TVVersion $a[0].Version) -ne $latest -or !(Test-TVHealth)) { return $false }
-            if ($needSvc -and !(Test-TVRunning $svc)) { return $false }
-            if ([IO.File]::Exists("$dir32\TeamViewer.exe") -or [IO.File]::Exists("$dir32\tvca.dll") -or [IO.File]::Exists($dll)) { return $false }
-            $reader=[IO.BinaryReader]::new([IO.File]::OpenRead($exe))
-            try {
-                $reader.BaseStream.Position=60
-                $reader.BaseStream.Position=$reader.ReadInt32()
-                return ($reader.ReadUInt32() -eq 0x4550 -and $reader.ReadUInt16() -eq 0x8664)
-            } finally { $reader.Dispose() }
         }
         $families=@{
             Host32='{150798A5-21DE-431E-BDC7-A822769BE9A2}'
@@ -279,7 +319,6 @@
             Full32='{98A72954-BC0F-11E8-9CC6-3F794D8C2BDE}'
             Full64='{F0C19578-BC20-4F79-B2C3-EA824DE91F34}'
         }
-        $wi=New-Object -ComObject WindowsInstaller.Installer
         foreach ($a in $apps) {
             if ($a.Type -eq 'EXE') { continue }
             if ((Get-TVMsiState $a.ID) -ne 5) { throw 'Invalid MSI registration' }
@@ -292,10 +331,10 @@
                 $legacy=$cache
             } elseif ($meta.UpgradeCode -ne $families["$($a.Role)$($a.Bits)"]) { throw 'Installed MSI mismatch' }
         }
-        if (!$ForceClean -and !$wrap.Count -and (Test-TVFull64)) {
-            Assert-TVSigner $exe
-            if ($service) { Assert-TVSigner $svc }
-            Write-Host "[$pc] UP TO DATE | Full Client x64 | $latest"
+        $report=Get-TVStatus
+        if ($report.LayoutOK) {
+            Confirm-TVInstall
+            Write-Host "[$pc] VERIFIED | Full Client x64 | $latest | Automatic"
             return
         }
         if (!$wrap.Count -and $client.Count -and $client[0].Type -eq 'EXE' -and $client[0].Bits -eq 32) {
@@ -320,7 +359,6 @@
         $new=Get-TVFullMedia $msi
         $hash=(Get-FileHash -LiteralPath $msi).Hash
         $install="/i `"$msi`" ALLUSERS=1 STARTWITHWINDOWS=1"
-        $needSvc=$true
         $now=@(Get-TVApps | Sort-Object ID)
         if (($now | ConvertTo-Json -Compress) -ne ($apps | ConvertTo-Json -Compress) -or (Get-TVVersion "$oldDir\TeamViewer.exe") -ne $old) { throw 'Installation changed' }
         Write-Host "[$pc] VERIFIED MEDIA | Full Client x64 | $latest"
@@ -388,8 +426,8 @@
             $recover=$true
             Invoke-TVMsi 'InstallFull64' $install
         }
+        if ((Get-TVMsiState $new.ProductCode) -ne 5) { throw 'Expected Full x64 MSI is not registered' }
         Confirm-TVInstall
-        if (!(Test-TVFull64)) { throw 'Full Client x64 verification failed' }
         $keep=$state.Pending
         Write-Host "[$pc] VERIFIED | Full Client x64 | $latest | RebootRequiredByMSI=$($state.Pending)"
     } catch {
@@ -400,8 +438,9 @@
                 if (![IO.File]::Exists("$dir32\TeamViewer.exe") -and @(Get-TVApps).Count -eq 0 -and (Get-TVMsiState $new.ProductCode) -eq -1) {
                     Write-Warning "$failure | Retrying installation once"
                     Invoke-TVMsi 'Recovery' $install
+                    if ((Get-TVMsiState $new.ProductCode) -ne 5) { throw 'Recovery MSI missing' }
                     Confirm-TVInstall
-                    if (!(Test-TVFull64)) { throw 'Recovery verification failed' }
+                    $keep=$state.Pending
                     Write-Host "[$pc] RECOVERED | Full Client x64 | $latest"
                     return
                 }
