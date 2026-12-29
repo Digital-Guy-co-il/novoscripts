@@ -202,7 +202,10 @@
         $apps=@(Get-TVApps | Sort-Object ID)
         $wrap=@($apps | Where-Object { $_.Type -eq 'Wrapper' })
         $client=@($apps | Where-Object { $_.Type -ne 'Wrapper' })
-        if ($wrap.Count -gt 1 -or $client.Count -gt 1) { throw 'Ambiguous installation' }
+        $full=@($client | Where-Object { $_.Type -eq 'EXE' -and $_.Role -eq 'Full' -and $_.Bits -eq 64 -and $_.ID -eq 'TeamViewer' })
+        $hosts=@($client | Where-Object { $_.Type -eq 'MSI' -and $_.Role -eq 'Host' -and $_.Bits -eq 32 })
+        $dual=(!$wrap.Count -and $client.Count -eq 2 -and $full.Count -eq 1 -and $hosts.Count -eq 1)
+        if ($wrap.Count -gt 1 -or ($client.Count -gt 1 -and !$dual)) { throw "Conflicting registrations | $($apps.ID -join ', ')" }
         $dir="$pf\TeamViewer"
         $dir32="$pf32\TeamViewer"
         $exe="$dir\TeamViewer.exe"
@@ -211,17 +214,39 @@
         $service=Get-Service -Name TeamViewer -ErrorAction SilentlyContinue
         $needSvc=[bool]$service
         $current=if ($client.Count) { $client[0] } elseif ($wrap.Count) { $wrap[0] } else { $null }
+        if ($dual) { $current=$full[0] }
         $oldDir=if ($current -and $current.Bits -eq 32) { $dir32 } else { $dir }
         $old=Get-TVVersion "$oldDir\TeamViewer.exe"
         foreach ($folder in $dir,$dir32) {
             if (![IO.Directory]::Exists($folder)) { continue }
             if ([IO.File]::GetAttributes($folder) -band [IO.FileAttributes]::ReparsePoint) { throw 'Redirected folder' }
-            if ($folder -ne $oldDir -and [IO.File]::Exists("$folder\TeamViewer.exe")) { throw 'Second client detected' }
+            if (!$dual -and $folder -ne $oldDir -and [IO.File]::Exists("$folder\TeamViewer.exe")) { throw 'Second client detected' }
         }
         if (!$apps.Count -and ($service -or $old.Major)) { throw 'Unregistered client' }
         if ($client.Count -and $client[0].Type -eq 'EXE' -and !$old.Major) { throw 'Unknown EXE path' }
         foreach ($a in $apps) { Write-Host "[$pc] Found $($a.Role) $($a.Bits)-bit | $($a.Type) | $($a.Version)" }
 
+        function Test-TVRunning($path) {
+            $s=Get-CimInstance -ClassName Win32_Service -Filter "Name='TeamViewer'"
+            if (!$s -or $s.State -ne 'Running' -or !$s.ProcessId) { return $false }
+            if ($dual -and $path -eq $svc -and $s.StartMode -ne 'Auto') { return $false }
+            if ($s.PathName.Trim() -notmatch ('^"?' + [regex]::Escape($path) + '"?(\s|$)')) { return $false }
+            $p=Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($s.ProcessId)"
+            return ($p.ExecutablePath -eq $path)
+        }
+        function Assert-TVDual {
+            if (!(Test-TVRunning "$dir32\TeamViewer_Service.exe")) { throw 'Expected running Host x86 service' }
+            foreach ($item in $full[0],$hosts[0]) {
+                $folder=if ($item.Bits -eq 64) { $dir } else { $dir32 }
+                foreach ($leaf in 'TeamViewer.exe','TeamViewer_Service.exe') {
+                    $file="$folder\$leaf"
+                    if ((Get-TVVersion $file) -ne (Convert-TVVersion $item.Version)) { throw "Version mismatch | $file" }
+                    Assert-TVSigner $file
+                }
+            }
+            if (![IO.File]::Exists("$dir\uninstall.exe")) { throw 'Incomplete EXE registration' }
+        }
+        if ($dual) { Assert-TVDual }
         [Net.ServicePointManager]::SecurityProtocol=$savedTLS -bor [Net.SecurityProtocolType]::Tls12
         $work=(New-Item -ItemType Directory -Path $pf -Name "TV-Setup-$([guid]::NewGuid().ToString('N'))").FullName
         $url='https://download.teamviewer.com/download'
@@ -239,6 +264,7 @@
             $a=@(Get-TVApps)
             if ($a.Count -ne 1 -or $a[0].Role -ne 'Full' -or $a[0].Bits -ne 64) { return $false }
             if ((Convert-TVVersion $a[0].Version) -ne $latest -or !(Test-TVHealth)) { return $false }
+            if ($needSvc -and !(Test-TVRunning $svc)) { return $false }
             if ([IO.File]::Exists("$dir32\TeamViewer.exe") -or [IO.File]::Exists("$dir32\tvca.dll") -or [IO.File]::Exists($dll)) { return $false }
             $reader=[IO.BinaryReader]::new([IO.File]::OpenRead($exe))
             try {
@@ -259,6 +285,7 @@
             if ((Get-TVMsiState $a.ID) -ne 5) { throw 'Invalid MSI registration' }
             $cache=Get-TVInfo $a.ID 'LocalPackage'
             $meta=Get-TVPackage $cache
+            if ($dual -and (Convert-TVVersion $meta.ProductVersion) -ne (Convert-TVVersion $a.Version)) { throw 'Wrong cached Host version' }
             if ($meta.ProductCode -ne $a.ID) { throw 'Wrong MSI product' }
             if ($a.Type -eq 'Wrapper') {
                 if ($meta.ProductName -notmatch '^TeamViewer.*\(MSI Wrapper\)$') { throw 'Unknown wrapper' }
@@ -292,12 +319,28 @@
         $msi="$work\TeamViewer_Full.msi"
         $new=Get-TVFullMedia $msi
         $hash=(Get-FileHash -LiteralPath $msi).Hash
-        $install="/i `"$msi`" ALLUSERS=1"
-        if ($needSvc) { $install+=' STARTWITHWINDOWS=1' }
+        $install="/i `"$msi`" ALLUSERS=1 STARTWITHWINDOWS=1"
+        $needSvc=$true
         $now=@(Get-TVApps | Sort-Object ID)
         if (($now | ConvertTo-Json -Compress) -ne ($apps | ConvertTo-Json -Compress) -or (Get-TVVersion "$oldDir\TeamViewer.exe") -ne $old) { throw 'Installation changed' }
         Write-Host "[$pc] VERIFIED MEDIA | Full Client x64 | $latest"
         $keep=$true
+        if ($dual) {
+            Assert-TVDual
+            $hostCode=$hosts[0].ID
+            if ((Get-TVMsiState $hostCode) -ne 5) { throw 'Host registration changed' }
+            Write-Host "[$pc] DUAL | Remove Host x86 | Keep Full x64 for migration"
+            Invoke-TVMsi 'RemoveHost32' "/x $hostCode"
+            for ($i=0; $i -lt 30; $i++) {
+                $s=Get-CimInstance -ClassName Win32_Service -Filter "Name='TeamViewer'"
+                $gone=(!$s -or $s.PathName -notlike "*$dir32\*")
+                if ($gone -and (Get-TVMsiState $hostCode) -eq -1 -and ![IO.File]::Exists("$dir32\TeamViewer.exe") -and ![IO.File]::Exists("$dir32\TeamViewer_Service.exe")) { break }
+                Start-Sleep -Seconds 1
+            }
+            if ($i -eq 30) { throw 'Host x86 removal incomplete' }
+            $client=@($full[0])
+            $recover=$true
+        }
         if ($wrap.Count) {
             $wrapDir=if ($wrap[0].Bits -eq 32) { $dir32 } else { $dir }
             $wrapDll="$wrapDir\tvca.dll"
