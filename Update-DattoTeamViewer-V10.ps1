@@ -175,7 +175,7 @@ param([switch]$Update)
             if ([IO.File]::Exists("$dir32\$n")) { "$dir32\$n" }
         })
         if ([IO.File]::Exists("$dir\tvca.dll")) { $files+="$dir\tvca.dll" }
-        if ($list.Count -eq 1 -and $list[0].Type -eq 'MSI' -and [IO.File]::Exists("$dir\uninstall.exe")) { $files+="$dir\uninstall.exe" }
+        if ([IO.File]::Exists("$dir\uninstall.exe")) { Write-Host "[$pc] INFO | Found $dir\uninstall.exe" }
         $s=Get-CimInstance -ClassName Win32_Service -Filter "Name='TeamViewer'"
         $p=if ($s.ProcessId) { Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($s.ProcessId)" }
         $pathOK=$s -and $s.PathName.Trim() -match ('^"?' + [regex]::Escape($svc) + '"?(\s|$)')
