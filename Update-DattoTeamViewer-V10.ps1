@@ -152,7 +152,12 @@
                 foreach ($r in @(Read-Rows $db $sql 4)) {
                     if ($r[0] -notin $actions) { continue }
                     $t = [int]$r[1] -band 63
-                    if ($t -eq 51 -and $r[2] -in 'REBOOT','DISABLEROLLBACK') { throw 'MSI policy override' }
+                    if ($t -eq 51 -and $r[2] -in 'REBOOT','DISABLEROLLBACK') {
+                        if ($r[2] -cne 'REBOOT' -or $r[3] -cne 'ReallySuppress') {
+                            throw "MSI policy blocked | $kind | $($r[0]) | $($r[2])=<$($r[3])>"
+                        }
+                        Write-Host "MSI_POLICY | $kind | $($r[0]) | REBOOT=ReallySuppress"
+                    }
                     if ($t -in 2,18,34,50) {
                         $rb = (([int]$r[1] -band 0x700) -eq 0x500)
                         Write-Host "MSI_ACTION | $kind | $($r[0]) | Type=$($r[1]) | Rollback=$rb | Source=$($r[2]) | Target=$($r[3])"
